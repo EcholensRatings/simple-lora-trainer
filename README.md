@@ -1,1 +1,104 @@
 # simple-lora-trainer
+
+A single-file LoRA trainer for **MOSS-Image** (OpenMOSS). Put images in
+`images/`, give each one a `.txt` caption with the same name, and run one
+script. The result is a `.safetensors` LoRA that loads in Forge Neo and ComfyUI.
+
+## Requirements
+
+- An NVIDIA GPU with about 16 GB of VRAM. The frozen base model is held in fp8 (~4.7 GB).
+- About 32 GB of system RAM. The Qwen3.5-9B text encoder (~18 GB in bf16) runs on the CPU.
+- About 20 GB of free disk space for the text encoder and VAE, which download on the first run.
+- Python 3.10 or newer.
+
+## Setup
+
+```powershell
+python -m venv venv
+venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+`requirements.txt` installs the CUDA 12.8 build of PyTorch. If your driver
+needs a different CUDA version, change the `--extra-index-url` line.
+
+Put a MOSS-Image transformer checkpoint at
+`model/moss_image_sft_bf16.safetensors`, or set `TRANSFORMER_PATH` to where
+yours is. Both checkpoint layouts work: the official one (separate q/k/v) and
+ComfyUI-saved ones (fused qkv). The text encoder, tokenizer and VAE download
+from `OpenMOSS-Team/MOSS-Image-Base` on Hugging Face.
+
+## Dataset
+
+Each image is captioned by the `.txt` file with the same name next to it:
+
+```
+images/
+  dog_01.jpg
+  dog_01.txt      a photo of sks dog lying on a beach
+  dog_02.png
+  dog_02.txt      a photo of sks dog in the snow, close-up
+  extra/
+    dog_03.webp   sub-folders are scanned too
+    dog_03.txt
+```
+
+- Supported formats: `.jpg`, `.jpeg`, `.png`, `.webp`.
+- Images without a `.txt` caption, and images that can't be opened, are skipped
+  and listed when the script starts.
+- An empty `.txt` file trains that image on the empty prompt.
+- Each image is resized to about 512×512 pixels in total, keeping its aspect
+  ratio. Anything more elongated than 2:1 is center-cropped.
+- The text encoder only runs for captions it hasn't seen before. The results
+  are cached, so editing one caption re-encodes only that caption.
+
+## Training
+
+```powershell
+venv\Scripts\python.exe train_moss_lora.py
+```
+
+Everything goes to `output/<OUTPUT_NAME>/`:
+
+| File | What it is |
+| --- | --- |
+| `moss_lora.safetensors` | the final LoRA |
+| `moss_lora_000250.safetensors`, ... | a checkpoint every `SAVE_EVERY` steps |
+| `samples/step_000250.png`, ... | preview grid: base model next to the LoRA |
+| `train_state.pt` | resume state |
+| `text_embeds.pt` | cached caption embeddings |
+
+Stopping and running the script again resumes from the last checkpoint. To
+start a new run, change `OUTPUT_NAME` or delete that folder.
+
+## Configuration
+
+There are no command-line flags. All settings are constants in the
+`# Config` block at the top of `train_moss_lora.py`. The ones you will most
+likely change:
+
+| Setting | Default | Notes |
+| --- | --- | --- |
+| `OUTPUT_NAME` | `moss_lora` | file name and output sub-folder |
+| `MAX_STEPS` | `2000` | optimizer steps; the start-up log shows how many passes over your images this makes |
+| `GRAD_ACCUM` | `4` | images per optimizer step |
+| `LEARNING_RATE` | `1e-4` | |
+| `RANK` / `ALPHA` | `16` / `16` | LoRA size and scale |
+| `TRAIN_AREA` | `512 * 512` | training resolution, in pixels |
+| `FLIP_PROB` | `0.0` | `0.5` mirrors half the images; leave at 0 if they contain text, logos or other one-sided details |
+| `CAPTION_DROPOUT` | `0.05` | fraction of steps trained on the empty prompt |
+| `SAMPLE_PROMPTS` | `[]` | preview prompts; when empty, the first two captions are used |
+| `SAMPLE_EVERY` / `SAVE_EVERY` | `250` | steps between previews / checkpoints (set `SAMPLE_EVERY` to 0 to turn previews off) |
+| `BASE_FP8` | `True` | set to `False` to keep the base model in bf16 (~9.5 GB) |
+
+## Using the LoRA
+
+The saved keys follow ai-toolkit's MOSS layout
+(`diffusion_model.layers.N.proj.{q,k,v,o,ffn_up_gate,ffn_down}.lora_A/B.weight`).
+The alpha scale is already folded into `lora_B`, so strength 1.0 in Forge Neo
+or ComfyUI matches what the trainer used. Block 22 has no LoRA, matching
+MOSS's CFG negative branch and ai-toolkit's MOSS LoRAs.
+
+## License
+
+MIT. See [LICENSE](LICENSE). The model code is a port of OpenMOSS's reference
+MOSS-Image pipeline (Apache-2.0).
