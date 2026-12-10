@@ -7,8 +7,10 @@ script. The result is a `.safetensors` LoRA that loads in Forge Neo and ComfyUI.
 ## Requirements
 
 - An NVIDIA GPU with about 16 GB of VRAM. The frozen base model is held in fp8 (~4.7 GB).
-- About 32 GB of system RAM. The Qwen3.5-9B text encoder (~18 GB in bf16) runs on the CPU.
-- About 20 GB of free disk space for the text encoder and VAE, which download on the first run.
+- About 32 GB of system RAM. The Qwen3.5-9B text encoder (~17 GB in bf16) is held in RAM
+  and copied to the GPU one layer at a time while it encodes captions.
+- About 20 GB of free disk space for the text encoder and VAE, which download on the first
+  run. Cached caption embeddings add about 1.5 MB per caption, in both disk and RAM.
 - Python 3.10 or newer.
 
 ## Setup
@@ -18,8 +20,10 @@ python -m venv venv
 venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-`requirements.txt` installs the CUDA 12.8 build of PyTorch. If your driver
-needs a different CUDA version, change the `--extra-index-url` line.
+`requirements.txt` installs the CUDA 13.2 build of PyTorch, which needs an
+NVIDIA driver that supports CUDA 13.2 or newer (`nvidia-smi` shows the version).
+For an older driver, change the `--extra-index-url` line and the `torch` pin
+to a build from https://download.pytorch.org/whl/ that your driver supports.
 
 Put a MOSS-Image transformer checkpoint at
 `model/moss_image_sft_bf16.safetensors`, or set `TRANSFORMER_PATH` to where
@@ -50,6 +54,8 @@ images/
   ratio. Anything more elongated than 2:1 is center-cropped.
 - The text encoder only runs for captions it hasn't seen before. The results
   are cached, so editing one caption re-encodes only that caption.
+- After the first download, the model files load from the local Hugging Face
+  cache, so training works without an internet connection.
 
 ## Training
 

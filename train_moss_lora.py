@@ -21,9 +21,10 @@ Run from this folder:
     venv\\Scripts\\python.exe train_moss_lora.py
 
 First run downloads the Qwen3.5-9B text encoder (~17 GB) and the FLUX.2 VAE from
-HF_REPO into the Hugging Face cache. The text encoder runs on the CPU, once per
-caption it has not seen; embeddings are cached in OUTPUT_DIR, so editing a
-caption only re-encodes that caption.
+HF_REPO into the Hugging Face cache; later runs load them from the cache without
+touching the network. The text encoder runs on the GPU before training starts,
+only for captions it has not seen; embeddings are cached in OUTPUT_DIR, so
+editing a caption only re-encodes that caption.
 """
 
 import gc
@@ -83,7 +84,7 @@ SEED = 0
 # Memory
 BASE_FP8 = True                 # frozen block weights in fp8 with per-row scales (~4.7 GB instead of ~9.5 GB)
 GRADIENT_CHECKPOINTING = True
-TEXT_ENCODER_DEVICE = "cpu"     # Qwen3.5-9B is ~18 GB in bf16, more than the GPU has; it only runs for new captions
+TEXT_ENCODER_BATCH_TOKENS = 16384  # captions per text-encoder pass x their padded length; lower it if encoding runs out of VRAM
 
 # Checkpoints and preview grids
 SAVE_EVERY = 250
@@ -331,42 +332,99 @@ def set_multiplier(model, value):
 # =============================================================================
 # Text encoder and VAE
 # =============================================================================
+def from_hub(cls, **kwargs):
+    """cls.from_pretrained(HF_REPO) from the local Hugging Face cache; only goes online if something isn't cached."""
+    try:
+        return cls.from_pretrained(HF_REPO, local_files_only=True, **kwargs)
+    except OSError:
+        return cls.from_pretrained(HF_REPO, **kwargs)
+
+
+def stream_to_gpu(module):
+    """Keep the module's weights on the CPU and copy them to the GPU only while it runs."""
+    tensors = [(t, t.data) for t in (*module.parameters(), *module.buffers())]
+
+    def load(*_):
+        for t, cpu in tensors:
+            t.data = cpu.to(DEVICE)
+
+    def unload(*_):
+        for t, cpu in tensors:
+            t.data = cpu
+
+    module.register_forward_pre_hook(load)
+    module.register_forward_hook(unload)
+
+
 @torch.no_grad()
 def encode_prompts(prompts):
     """Qwen3.5 last hidden state over the chat template, as in the official pipeline.
 
     Cached on disk by prompt text. Returned on the CPU as [1, S, D]; move each to the GPU when used.
+
+    Runs on the GPU before the VAE and transformer are loaded. The ~16 GB of decoder layers don't fit, so
+    each layer's weights are copied in only while it runs, and prompts go through in length-sorted batches
+    so each copy serves many prompts. Prompts are right-padded: the model is causal (attention, conv and
+    delta-rule recurrence), so padding after a prompt never changes that prompt's hidden states.
     """
     path = OUTPUT_DIR / "text_embeds.pt"
     cache = torch.load(path, weights_only=True) if path.exists() else {}
-    missing = sorted({p for p in prompts if p not in cache})
+    missing = [p for p in dict.fromkeys(prompts) if p not in cache]
     if missing:
         from transformers import AutoModel, AutoTokenizer
 
-        print(f"Encoding {len(missing)} prompt(s) with the text encoder on {TEXT_ENCODER_DEVICE} (cached for later runs)")
-        tokenizer = AutoTokenizer.from_pretrained(HF_REPO, subfolder="tokenizer")
-        encoder = AutoModel.from_pretrained(HF_REPO, subfolder="text_encoder", dtype=torch.bfloat16)
-        encoder = encoder.to(TEXT_ENCODER_DEVICE).eval()
-        t0 = time.time()
-        for i, prompt in enumerate(missing, 1):
+        print(f"Encoding {len(missing)} prompt(s) with the text encoder (cached for later runs)")
+        tokenizer = from_hub(AutoTokenizer, subfolder="tokenizer")
+        text_model = from_hub(AutoModel, subfolder="text_encoder", dtype=torch.bfloat16).language_model.eval()
+        for name, child in text_model.named_children():
+            if name == "layers":
+                for layer in child:
+                    stream_to_gpu(layer)
+            else:
+                child.to(DEVICE)  # token embeddings (~2 GB), final norm, rotary table
+
+        token_ids = []
+        for prompt in missing:
             text = tokenizer.apply_chat_template([{"role": "user", "content": prompt}], tokenize=False,
                                                  add_generation_prompt=True, enable_thinking=True)
-            inputs = tokenizer(text, return_tensors="pt").to(TEXT_ENCODER_DEVICE)
-            cache[prompt] = encoder(**inputs, use_cache=False, return_dict=True).last_hidden_state[0].to(torch.bfloat16).cpu()
-            if i % 25 == 0 or i == len(missing):  # save as we go so an interrupted run keeps its progress
-                tmp = path.with_suffix(".pt.tmp")
-                torch.save(cache, tmp)
-                tmp.replace(path)
-                print(f"  {i}/{len(missing)} encoded ({(time.time() - t0) / i:.1f}s each)")
-        del encoder
+            token_ids.append(tokenizer(text)["input_ids"])
+        batches = []
+        for i in sorted(range(len(missing)), key=lambda i: len(token_ids[i])):
+            if batches and (len(batches[-1]) + 1) * len(token_ids[i]) <= TEXT_ENCODER_BATCH_TOKENS:
+                batches[-1].append(i)
+            else:
+                batches.append([i])
+
+        pad_id = tokenizer.pad_token_id or 0
+        t0, done = time.time(), 0
+        for n, batch in enumerate(batches, 1):
+            lengths = [len(token_ids[i]) for i in batch]
+            ids = torch.full((len(batch), max(lengths)), pad_id, dtype=torch.long)
+            mask = torch.zeros_like(ids)
+            for row, (i, length) in enumerate(zip(batch, lengths)):
+                ids[row, :length] = torch.tensor(token_ids[i])
+                mask[row, :length] = 1
+            hidden = text_model(input_ids=ids.to(DEVICE), attention_mask=mask.to(DEVICE), use_cache=False).last_hidden_state
+            hidden = hidden.to(torch.bfloat16).cpu()
+            for row, (i, length) in enumerate(zip(batch, lengths)):
+                cache[missing[i]] = hidden[row, :length].clone()
+            done += len(batch)
+            if n % 10 == 0 or n == len(batches):
+                elapsed = time.time() - t0
+                print(f"  {done}/{len(missing)} encoded, {elapsed:.0f}s, ETA {elapsed / done * (len(missing) - done):.0f}s")
+        del text_model
         gc.collect()
+        torch.cuda.empty_cache()
+        tmp = path.with_suffix(".pt.tmp")
+        torch.save(cache, tmp)
+        tmp.replace(path)
     return {p: cache[p][None] for p in prompts}
 
 
 def load_vae():
     from diffusers import AutoencoderKLFlux2
 
-    vae = AutoencoderKLFlux2.from_pretrained(HF_REPO, subfolder="vae", torch_dtype=torch.float32)
+    vae = from_hub(AutoencoderKLFlux2, subfolder="vae", torch_dtype=torch.float32)
     return vae.to(DEVICE).eval().requires_grad_(False)
 
 

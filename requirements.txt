@@ -1,7 +1,7 @@
---extra-index-url https://download.pytorch.org/whl/cu128
-torch
-numpy
-pillow
-safetensors
-transformers
-diffusers
+--extra-index-url https://download.pytorch.org/whl/cu132
+torch==2.15.0+cu132
+numpy==2.5.5
+pillow==13.0.0
+safetensors==0.8.0
+transformers==5.27.0
+diffusers==0.43.0
