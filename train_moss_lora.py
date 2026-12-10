@@ -74,7 +74,7 @@ FLIP_PROB = 0.0                 # 0.5 doubles the data, but mirrors anything asy
 NUM_WORKERS = 4
 
 # Optimization
-MAX_STEPS = 2700                # optimizer steps
+EPOCHS = 2                      # passes over the dataset; fractions work (e.g. 1.5)
 GRAD_ACCUM = 4                  # images per optimizer step (micro-batch is 1 image)
 LEARNING_RATE = 1e-4
 WEIGHT_DECAY = 0.01
@@ -89,10 +89,10 @@ GRADIENT_CHECKPOINTING = True
 TEXT_ENCODER_BATCH_TOKENS = 16384  # captions per text-encoder pass x their padded length; lower it if encoding runs out of VRAM
 
 # Checkpoints and preview grids
-SAVE_EVERY = 250
+SAVES_PER_EPOCH = 4             # LoRA checkpoint + preview grid each time another 1/4 epoch is complete
+SAMPLE_PREVIEWS = True          # False: save checkpoints only, no preview grids
 RESUME = True                   # continue from OUTPUT_DIR/train_state.pt if it exists
-LOG_EVERY = 10
-SAMPLE_EVERY = 250              # 0 disables previews
+LOG_EVERY = 10                  # optimizer steps between log lines
 SAMPLE_PROMPTS = []             # one grid row per prompt; empty = the first 2 captions of the dataset
 SAMPLE_MULTIPLIERS = (0.0, 1.0)  # grid columns: 0 = base model, 1 = LoRA as trained
 SAMPLE_WIDTH = 768
@@ -554,16 +554,23 @@ class CaptionDataset(Dataset):
 
 
 class InfiniteShuffleSampler(Sampler):
-    """Endless run of shuffled epochs: every image once per epoch."""
+    """Endless run of shuffled epochs (every image once per epoch), the same order on every run.
 
-    def __init__(self, size, seed):
+    The first `skip` indices are dropped, so a resumed run picks up mid-epoch where the last one stopped.
+    """
+
+    def __init__(self, size, seed, skip):
         self.size = size
         self.seed = seed
+        self.skip = skip
 
     def __iter__(self):
         g = torch.Generator().manual_seed(self.seed)
+        skip = self.skip
         while True:
-            yield from torch.randperm(self.size, generator=g).tolist()
+            order = torch.randperm(self.size, generator=g).tolist()
+            yield from order[skip:]
+            skip = max(0, skip - self.size)
 
 
 def sample_sigma():
@@ -591,7 +598,7 @@ def moss_sigmas(steps):
 
 
 @torch.no_grad()
-def sample_previews(model, vae, embeds, prompts, step):
+def sample_previews(model, vae, embeds, prompts, epoch):
     sigmas = moss_sigmas(SAMPLE_STEPS)
     uncond_context = embeds[""].to(DEVICE)
     rows = []
@@ -623,7 +630,7 @@ def sample_previews(model, vae, embeds, prompts, step):
     for r, row in enumerate(rows):
         for c, img in enumerate(row):
             grid.paste(img, (c * SAMPLE_WIDTH, label_h + r * SAMPLE_HEIGHT))
-    path = OUTPUT_DIR / "samples" / f"step_{step:06d}.png"
+    path = OUTPUT_DIR / "samples" / f"epoch_{epoch:.2f}.png"
     path.parent.mkdir(parents=True, exist_ok=True)
     grid.save(path)
     print(f"Saved preview grid {path}")
@@ -647,7 +654,8 @@ def save_lora(model, path, step, num_images):
         "ss_network_dim": str(RANK),
         "ss_network_alpha": str(RANK),  # ALPHA/RANK is already folded into lora_B
         "ss_num_train_images": str(num_images),
-        "training_info": json.dumps({"step": step, "images": num_images, "base": TRANSFORMER_PATH.name}),
+        "training_info": json.dumps({"step": step, "epoch": round(step * GRAD_ACCUM / num_images, 3),
+                                     "images": num_images, "base": TRANSFORMER_PATH.name}),
     }
     save_file(tensors, str(path), metadata=metadata)
     print(f"Saved LoRA {path}")
@@ -672,7 +680,7 @@ def main():
     items = build_dataset()
     captions = list(dict.fromkeys(caption for _, caption in items))
     sample_prompts = SAMPLE_PROMPTS or captions[:2]
-    if SAMPLE_EVERY:
+    if SAMPLE_PREVIEWS:
         print("Preview prompts:\n" + "\n".join(f"  {p!r}" for p in sample_prompts) + "\n")
     embeds = encode_prompts([*captions, "", *sample_prompts])
     vae = load_vae()
@@ -693,21 +701,29 @@ def main():
         optimizer.load_state_dict(state["optimizer"])
         scheduler.load_state_dict(state["scheduler"])
         start = state["step"]
-        print(f"Resumed from step {start}")
-    if start >= MAX_STEPS:
-        print(f"Already at step {start} >= MAX_STEPS ({MAX_STEPS}); nothing to do.")
+        print(f"Resumed from step {start} (epoch {start * GRAD_ACCUM / len(items):.2f})")
+
+    # Steps after which each 1/SAVES_PER_EPOCH of an epoch is complete -> that epoch count.
+    total_steps = math.ceil(EPOCHS * len(items) / GRAD_ACCUM)
+    saves = {}
+    for k in range(1, math.ceil(EPOCHS * SAVES_PER_EPOCH) + 1):
+        epoch = min(k / SAVES_PER_EPOCH, EPOCHS)
+        saves[min(total_steps, math.ceil(epoch * len(items) / GRAD_ACCUM))] = epoch
+    if start >= total_steps:
+        print(f"Already at step {start} of {total_steps} ({EPOCHS:g} epochs); nothing to do.")
         return
 
-    loader = DataLoader(CaptionDataset(items), batch_size=1, sampler=InfiniteShuffleSampler(len(items), SEED + start),
+    loader = DataLoader(CaptionDataset(items), batch_size=1,
+                        sampler=InfiniteShuffleSampler(len(items), SEED, start * GRAD_ACCUM),
                         num_workers=NUM_WORKERS, persistent_workers=NUM_WORKERS > 0, pin_memory=True)
     data = iter(loader)
 
-    epochs = GRAD_ACCUM * (MAX_STEPS - start) / len(items)
-    print(f"Training {start} -> {MAX_STEPS} steps, {GRAD_ACCUM} images/step (~{epochs:.1f} epochs over "
-          f"{len(items)} images), ~{TRAIN_AREA / 1e6:.2f} MP per image")
+    print(f"Training {EPOCHS:g} epochs over {len(items)} images = {total_steps} steps of {GRAD_ACCUM} images, "
+          f"~{TRAIN_AREA / 1e6:.2f} MP per image. Saving every 1/{SAVES_PER_EPOCH} epoch "
+          f"(every ~{len(items) / SAVES_PER_EPOCH / GRAD_ACCUM:.0f} steps).")
     t0, log_loss, log_n = time.time(), 0.0, 0
     torch.cuda.reset_peak_memory_stats()
-    for step in range(start, MAX_STEPS):
+    for step in range(start, total_steps):
         for _ in range(GRAD_ACCUM):
             pixels, caption = next(data)
             x0 = vae_encode(vae, pixels)
@@ -729,18 +745,19 @@ def main():
         if done % LOG_EVERY == 0:
             elapsed = time.time() - t0
             per_step = elapsed / (done - start)
-            eta = per_step * (MAX_STEPS - done)
-            print(f"step {done}/{MAX_STEPS}  loss {log_loss / log_n:.4f}  grad {grad_norm:.3f}  "
-                  f"lr {scheduler.get_last_lr()[0]:.2e}  {per_step:.2f}s/step  ETA {eta / 3600:.1f}h  "
-                  f"vram {torch.cuda.max_memory_allocated() / 2**30:.1f}GB")
+            eta = per_step * (total_steps - done)
+            print(f"epoch {done * GRAD_ACCUM / len(items):.2f}/{EPOCHS:g}  step {done}/{total_steps}  "
+                  f"loss {log_loss / log_n:.4f}  grad {grad_norm:.3f}  lr {scheduler.get_last_lr()[0]:.2e}  "
+                  f"{per_step:.2f}s/step  ETA {eta / 3600:.1f}h  vram {torch.cuda.max_memory_allocated() / 2**30:.1f}GB")
             log_loss, log_n = 0.0, 0
-        if done % SAVE_EVERY == 0 or done == MAX_STEPS:
-            save_lora(model, OUTPUT_DIR / f"{OUTPUT_NAME}_{done:06d}.safetensors", done, len(items))
+        if done in saves:
+            epoch = saves[done]
+            save_lora(model, OUTPUT_DIR / f"{OUTPUT_NAME}_epoch{epoch:.2f}.safetensors", done, len(items))
             save_state(model, optimizer, scheduler, done)
-        if SAMPLE_EVERY and (done % SAMPLE_EVERY == 0 or done == MAX_STEPS):
-            sample_previews(model, vae, embeds, sample_prompts, done)
+            if SAMPLE_PREVIEWS:
+                sample_previews(model, vae, embeds, sample_prompts, epoch)
 
-    save_lora(model, OUTPUT_DIR / f"{OUTPUT_NAME}.safetensors", MAX_STEPS, len(items))
+    save_lora(model, OUTPUT_DIR / f"{OUTPUT_NAME}.safetensors", total_steps, len(items))
 
 
 if __name__ == "__main__":

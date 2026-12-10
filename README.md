@@ -69,9 +69,9 @@ Each run writes to `output/<OUTPUT_NAME>/`:
 | File | What it is |
 | --- | --- |
 | `<OUTPUT_NAME>.safetensors` | the final LoRA |
-| `<OUTPUT_NAME>_000250.safetensors`, ... | a checkpoint every `SAVE_EVERY` steps |
-| `samples/step_000250.png`, ... | preview grid: base model next to the LoRA |
-| `train_state.pt` | resume state |
+| `<OUTPUT_NAME>_epoch0.25.safetensors`, ... | a checkpoint each time another 1/`SAVES_PER_EPOCH` of an epoch is complete |
+| `samples/epoch_0.25.png`, ... | preview grid at each checkpoint: base model next to the LoRA |
+| `train_state.pt` | resume state (resuming continues the interrupted epoch in the same image order) |
 
 Caption embeddings are cached in `output/text_embeds.pt`, shared by all runs.
 
@@ -87,7 +87,7 @@ likely change:
 | Setting | Default | Notes |
 | --- | --- | --- |
 | `OUTPUT_NAME` | `moss_lora_768` | file name and output sub-folder |
-| `MAX_STEPS` | `2700` | optimizer steps; the start-up log shows how many passes over your images this makes |
+| `EPOCHS` | `2` | passes over the dataset; fractions work; the start-up log shows the step count |
 | `GRAD_ACCUM` | `4` | images per optimizer step |
 | `LEARNING_RATE` | `1e-4` | |
 | `RANK` / `ALPHA` | `32` / `32` | LoRA size and scale; keep them equal |
@@ -96,7 +96,8 @@ likely change:
 | `FLIP_PROB` | `0.0` | `0.5` mirrors half the images; leave at 0 if they contain text, logos or other one-sided details |
 | `CAPTION_DROPOUT` | `0.05` | fraction of steps trained on the empty prompt |
 | `SAMPLE_PROMPTS` | `[]` | preview prompts; when empty, the first two captions are used |
-| `SAMPLE_EVERY` / `SAVE_EVERY` | `250` | steps between previews / checkpoints (set `SAMPLE_EVERY` to 0 to turn previews off) |
+| `SAVES_PER_EPOCH` | `4` | checkpoint + preview grid every 1/4 epoch |
+| `SAMPLE_PREVIEWS` | `True` | set to `False` to save checkpoints without preview grids |
 | `BASE_FP8` | `True` | set to `False` to keep the base model in bf16 (~9.5 GB) |
 
 ## Using the LoRA
