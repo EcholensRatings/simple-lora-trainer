@@ -95,7 +95,8 @@ likely change:
 | `MIN_SHORT_SIDE` | `768` | smaller images are skipped; keep it at least the side of `TRAIN_AREA` |
 | `FLIP_PROB` | `0.0` | `0.5` mirrors half the images; leave at 0 if they contain text, logos or other one-sided details |
 | `CAPTION_DROPOUT` | `0.05` | fraction of steps trained on the empty prompt |
-| `SAMPLE_PROMPTS` | `[]` | preview prompts; when empty, the first two captions are used |
+| `SAMPLE_PROMPTS` | `[]` | preview prompts, one grid row each; when empty, `SAMPLE_COUNT` captions spread across the dataset are used |
+| `SAMPLE_COUNT` | `6` | number of preview rows taken from the dataset |
 | `SAVES_PER_EPOCH` | `4` | checkpoint + preview grid every 1/4 epoch |
 | `SAMPLE_PREVIEWS` | `True` | set to `False` to save checkpoints without preview grids |
 | `BASE_FP8` | `True` | set to `False` to keep the base model in bf16 (~9.5 GB) |

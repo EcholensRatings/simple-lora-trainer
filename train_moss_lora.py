@@ -93,7 +93,8 @@ SAVES_PER_EPOCH = 4             # LoRA checkpoint + preview grid each time anoth
 SAMPLE_PREVIEWS = True          # False: save checkpoints only, no preview grids
 RESUME = True                   # continue from OUTPUT_DIR/train_state.pt if it exists
 LOG_EVERY = 10                  # optimizer steps between log lines
-SAMPLE_PROMPTS = []             # one grid row per prompt; empty = the first 2 captions of the dataset
+SAMPLE_PROMPTS = []             # one grid row per prompt; empty = SAMPLE_COUNT captions spread across the dataset
+SAMPLE_COUNT = 6
 SAMPLE_MULTIPLIERS = (0.0, 1.0)  # grid columns: 0 = base model, 1 = LoRA as trained
 SAMPLE_WIDTH = 768
 SAMPLE_HEIGHT = 768
@@ -598,7 +599,8 @@ def moss_sigmas(steps):
 
 
 @torch.no_grad()
-def sample_previews(model, vae, embeds, prompts, epoch):
+def sample_previews(model, vae, embeds, prompts, epoch, base_images):
+    """base_images: prompt -> base-model image. The base column never changes, so it is rendered once and reused."""
     sigmas = moss_sigmas(SAMPLE_STEPS)
     uncond_context = embeds[""].to(DEVICE)
     rows = []
@@ -606,6 +608,9 @@ def sample_previews(model, vae, embeds, prompts, epoch):
         context = embeds[prompt].to(DEVICE)
         row = []
         for strength in SAMPLE_MULTIPLIERS:
+            if strength == 0 and prompt in base_images:
+                row.append(base_images[prompt])
+                continue
             set_multiplier(model, strength)
             g = torch.Generator(DEVICE).manual_seed(SAMPLE_SEED)
             x = torch.randn((1, model.latent_channels, SAMPLE_HEIGHT // 16, SAMPLE_WIDTH // 16),
@@ -617,6 +622,8 @@ def sample_previews(model, vae, embeds, prompts, epoch):
                 x = x + (s_next - s) * (uncond + SAMPLE_CFG * (cond - uncond))
             img = (vae_decode(vae, x)[0].permute(1, 2, 0).cpu().numpy() + 1) * 127.5
             row.append(Image.fromarray(img.round().clip(0, 255).astype(np.uint8)))
+            if strength == 0:
+                base_images[prompt] = row[-1]
         rows.append(row)
     set_multiplier(model, 1.0)
 
@@ -679,7 +686,9 @@ def main():
 
     items = build_dataset()
     captions = list(dict.fromkeys(caption for _, caption in items))
-    sample_prompts = SAMPLE_PROMPTS or captions[:2]
+    count = min(SAMPLE_COUNT, len(captions))
+    sample_prompts = SAMPLE_PROMPTS or [captions[i * len(captions) // count] for i in range(count)]
+    base_images = {}
     if SAMPLE_PREVIEWS:
         print("Preview prompts:\n" + "\n".join(f"  {p!r}" for p in sample_prompts) + "\n")
     embeds = encode_prompts([*captions, "", *sample_prompts])
@@ -755,7 +764,7 @@ def main():
             save_lora(model, OUTPUT_DIR / f"{OUTPUT_NAME}_epoch{epoch:.2f}.safetensors", done, len(items))
             save_state(model, optimizer, scheduler, done)
             if SAMPLE_PREVIEWS:
-                sample_previews(model, vae, embeds, sample_prompts, epoch)
+                sample_previews(model, vae, embeds, sample_prompts, epoch, base_images)
 
     save_lora(model, OUTPUT_DIR / f"{OUTPUT_NAME}.safetensors", total_steps, len(items))
 
