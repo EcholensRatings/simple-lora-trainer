@@ -47,10 +47,11 @@ images/
 ```
 
 - Supported formats: `.jpg`, `.jpeg`, `.png`, `.webp`.
-- Images without a `.txt` caption, and images that can't be opened, are skipped
-  and listed when the script starts.
+- Images without a `.txt` caption, images that can't be opened, and images
+  whose short side is under `MIN_SHORT_SIDE` (768 px) are skipped and listed
+  when the script starts. Upscaled small images teach the LoRA blur.
 - An empty `.txt` file trains that image on the empty prompt.
-- Each image is resized to about 512×512 pixels in total, keeping its aspect
+- Each image is resized to about 768×768 pixels in total, keeping its aspect
   ratio. Anything more elongated than 2:1 is center-cropped.
 - The text encoder only runs for captions it hasn't seen before. The results
   are cached, so editing one caption re-encodes only that caption.
@@ -63,15 +64,16 @@ images/
 venv\Scripts\python.exe train_moss_lora.py
 ```
 
-Everything goes to `output/<OUTPUT_NAME>/`:
+Each run writes to `output/<OUTPUT_NAME>/`:
 
 | File | What it is |
 | --- | --- |
-| `moss_lora.safetensors` | the final LoRA |
-| `moss_lora_000250.safetensors`, ... | a checkpoint every `SAVE_EVERY` steps |
+| `<OUTPUT_NAME>.safetensors` | the final LoRA |
+| `<OUTPUT_NAME>_000250.safetensors`, ... | a checkpoint every `SAVE_EVERY` steps |
 | `samples/step_000250.png`, ... | preview grid: base model next to the LoRA |
 | `train_state.pt` | resume state |
-| `text_embeds.pt` | cached caption embeddings |
+
+Caption embeddings are cached in `output/text_embeds.pt`, shared by all runs.
 
 Stopping and running the script again resumes from the last checkpoint. To
 start a new run, change `OUTPUT_NAME` or delete that folder.
@@ -84,12 +86,13 @@ likely change:
 
 | Setting | Default | Notes |
 | --- | --- | --- |
-| `OUTPUT_NAME` | `moss_lora` | file name and output sub-folder |
-| `MAX_STEPS` | `2000` | optimizer steps; the start-up log shows how many passes over your images this makes |
+| `OUTPUT_NAME` | `moss_lora_768` | file name and output sub-folder |
+| `MAX_STEPS` | `2700` | optimizer steps; the start-up log shows how many passes over your images this makes |
 | `GRAD_ACCUM` | `4` | images per optimizer step |
 | `LEARNING_RATE` | `1e-4` | |
-| `RANK` / `ALPHA` | `16` / `16` | LoRA size and scale |
-| `TRAIN_AREA` | `512 * 512` | training resolution, in pixels |
+| `RANK` / `ALPHA` | `32` / `32` | LoRA size and scale; keep them equal |
+| `TRAIN_AREA` | `768 * 768` | training resolution, in pixels |
+| `MIN_SHORT_SIDE` | `768` | smaller images are skipped; keep it at least the side of `TRAIN_AREA` |
 | `FLIP_PROB` | `0.0` | `0.5` mirrors half the images; leave at 0 if they contain text, logos or other one-sided details |
 | `CAPTION_DROPOUT` | `0.05` | fraction of steps trained on the empty prompt |
 | `SAMPLE_PROMPTS` | `[]` | preview prompts; when empty, the first two captions are used |

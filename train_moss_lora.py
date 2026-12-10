@@ -23,8 +23,8 @@ Run from this folder:
 First run downloads the Qwen3.5-9B text encoder (~17 GB) and the FLUX.2 VAE from
 HF_REPO into the Hugging Face cache; later runs load them from the cache without
 touching the network. The text encoder runs on the GPU before training starts,
-only for captions it has not seen; embeddings are cached in OUTPUT_DIR, so
-editing a caption only re-encodes that caption.
+only for captions it has not seen; embeddings are cached in TEXT_EMBEDS_PATH
+(shared by all runs), so editing a caption only re-encodes that caption.
 """
 
 import gc
@@ -54,25 +54,27 @@ IMAGES_DIR = DATA_DIR / "images"  # foo.jpg is captioned by foo.txt in the same 
 TRANSFORMER_PATH = DATA_DIR / "model" / "moss_image_sft_bf16.safetensors"  # MOSS-Image transformer checkpoint
 HF_REPO = "OpenMOSS-Team/MOSS-Image-Base"  # text encoder, tokenizer and VAE come from here
 
-OUTPUT_NAME = "moss_lora"
-OUTPUT_DIR = DATA_DIR / "output" / OUTPUT_NAME  # checkpoints, resume state, previews, text-embedding cache
+OUTPUT_NAME = "moss_lora_768"
+OUTPUT_DIR = DATA_DIR / "output" / OUTPUT_NAME  # checkpoints, resume state, previews
+TEXT_EMBEDS_PATH = DATA_DIR / "output" / "text_embeds.pt"  # caption-embedding cache, keyed by caption text, shared by all runs
 
 # LoRA
-RANK = 16
-ALPHA = 16.0
+RANK = 32
+ALPHA = 32.0                    # keep equal to RANK: the update is scaled by ALPHA / RANK
 LORA_TARGETS = ("q", "k", "v", "o", "ffn_up_gate", "ffn_down")
 SKIP_LORA_LAYERS = (22,)        # MOSS skips block 22 in the CFG negative branch; ai-toolkit's MOSS LoRAs leave it out too
 
 # Data
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
-TRAIN_AREA = 512 * 512          # every image is resized to ~this many pixels, aspect kept, sides multiples of 16
+TRAIN_AREA = 768 * 768          # every image is resized to ~this many pixels, aspect kept, sides multiples of 16
+MIN_SHORT_SIDE = 768            # smaller images are skipped: upscaling them teaches the LoRA blur. Keep >= sqrt(TRAIN_AREA)
 MAX_ASPECT = 2.0                # center-crop anything more elongated than 2:1
 CAPTION_DROPOUT = 0.05          # fraction of steps trained on the empty prompt, so the CFG negative branch keeps up
 FLIP_PROB = 0.0                 # 0.5 doubles the data, but mirrors anything asymmetric (text, logos, a hair part)
 NUM_WORKERS = 4
 
 # Optimization
-MAX_STEPS = 2000                # optimizer steps
+MAX_STEPS = 2700                # optimizer steps
 GRAD_ACCUM = 4                  # images per optimizer step (micro-batch is 1 image)
 LEARNING_RATE = 1e-4
 WEIGHT_DECAY = 0.01
@@ -367,7 +369,7 @@ def encode_prompts(prompts):
     so each copy serves many prompts. Prompts are right-padded: the model is causal (attention, conv and
     delta-rule recurrence), so padding after a prompt never changes that prompt's hidden states.
     """
-    path = OUTPUT_DIR / "text_embeds.pt"
+    path = TEXT_EMBEDS_PATH
     cache = torch.load(path, weights_only=True) if path.exists() else {}
     missing = [p for p in dict.fromkeys(prompts) if p not in cache]
     if missing:
@@ -477,13 +479,15 @@ def build_dataset():
     with ThreadPoolExecutor(16) as ex:
         sizes = list(ex.map(image_size, [p for p, _ in entries]))
 
-    items, unreadable, upscaled = [], [], 0
+    items, unreadable, too_small, upscaled = [], [], [], 0
     for (path, caption), size in zip(entries, sizes):
         if size is None:
             unreadable.append(path)
-            continue
-        upscaled += size[0] * size[1] < TRAIN_AREA
-        items.append((str(path), caption))
+        elif min(size) < MIN_SHORT_SIDE:
+            too_small.append(path)
+        else:
+            upscaled += size[0] * size[1] < TRAIN_AREA
+            items.append((str(path), caption))
 
     def names(paths):
         shown = ", ".join(p.relative_to(IMAGES_DIR).as_posix() for p in paths[:10])
@@ -493,6 +497,8 @@ def build_dataset():
         print(f"Skipping {len(no_caption)} image(s) with no .txt caption: {names(no_caption)}")
     if unreadable:
         print(f"Skipping {len(unreadable)} unreadable image(s): {names(unreadable)}")
+    if too_small:
+        print(f"Skipping {len(too_small)} image(s) with a short side under {MIN_SHORT_SIDE}px: {names(too_small)}")
     if not items:
         raise SystemExit(f"No usable images in {IMAGES_DIR}. Put each image next to a .txt caption with the same name.")
 
