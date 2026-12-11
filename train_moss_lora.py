@@ -1,16 +1,16 @@
 """
 LoRA trainer for MOSS-Image (OpenMOSS).
 
-Trains an ordinary LoRA on the images in IMAGES_DIR, each captioned by the .txt
-file with the same name next to it:
+Trains an ordinary LoRA on the images in IMAGES_DIR, each optionally captioned
+by the .txt file with the same name next to it:
 
     images/cat_01.png   images/cat_01.txt   ("a photo of sks cat on a sofa")
     images/cat_02.jpg   images/cat_02.txt
+    images/cat_03.jpg   (no .txt: trains on DEFAULT_CAPTION)
     ...
 
-Sub-folders are scanned too. Images without a caption file are skipped and
-listed at startup. Every step applies the LoRA at strength 1 and uses the
-ordinary flow-matching loss on one image with its caption.
+Sub-folders are scanned too. Every step applies the LoRA at strength 1 and uses
+the ordinary flow-matching loss on one image with its caption.
 
 Output keys use ai-toolkit's MOSS layout
 (diffusion_model.layers.N.proj.{q,k,v,o,ffn_up_gate,ffn_down}.lora_A/B.weight, no
@@ -49,9 +49,10 @@ from torch.utils.data import DataLoader, Dataset, Sampler
 # Config
 # =============================================================================
 DATA_DIR = Path(__file__).resolve().parent
-IMAGES_DIR = DATA_DIR / "images"  # foo.jpg is captioned by foo.txt in the same folder; sub-folders included
+IMAGES_DIR = DATA_DIR / "images"  # foo.jpg is captioned by foo.txt in the same folder (optional); sub-folders included
+DEFAULT_CAPTION = ""             # caption for images with no .txt file; "" = empty prompt, or e.g. a trigger word like "sks style"
 
-TRANSFORMER_PATH = DATA_DIR / "model" / "moss_image_sft_bf16.safetensors"  # MOSS-Image transformer checkpoint
+TRANSFORMER_PATH = DATA_DIR / "model" / "*.safetensors"  # MOSS-Image transformer checkpoint; wildcards OK if they match exactly one file
 HF_REPO = "OpenMOSS-Team/MOSS-Image-Base"  # text encoder, tokenizer and VAE come from here
 
 OUTPUT_NAME = "moss_lora_768"
@@ -59,8 +60,8 @@ OUTPUT_DIR = DATA_DIR / "output" / OUTPUT_NAME  # checkpoints, resume state, pre
 TEXT_EMBEDS_PATH = DATA_DIR / "output" / "text_embeds.pt"  # caption-embedding cache, keyed by caption text, shared by all runs
 
 # LoRA
-RANK = 32
-ALPHA = 32.0                    # keep equal to RANK: the update is scaled by ALPHA / RANK
+RANK = 4
+ALPHA = 4.0                    # keep equal to RANK: the update is scaled by ALPHA / RANK
 LORA_TARGETS = ("q", "k", "v", "o", "ffn_up_gate", "ffn_down")
 SKIP_LORA_LAYERS = (22,)        # MOSS skips block 22 in the CFG negative branch; ai-toolkit's MOSS LoRAs leave it out too
 
@@ -307,10 +308,21 @@ class MOSSTransformer(nn.Module):
         return self.final_linear_video(h).transpose(1, 2).reshape(batch, -1, height, width)
 
 
-def load_transformer():
-    print(f"Loading transformer from {TRANSFORMER_PATH} ({'fp8' if BASE_FP8 else 'bf16'} base weights)")
+def find_transformer():
+    """The checkpoint TRANSFORMER_PATH points to. Its file name may be a pattern like *.safetensors."""
+    matches = sorted(TRANSFORMER_PATH.parent.glob(TRANSFORMER_PATH.name))
+    if not matches:
+        raise SystemExit(f"No transformer checkpoint matches {TRANSFORMER_PATH}.")
+    if len(matches) > 1:
+        raise SystemExit(f"{TRANSFORMER_PATH} matches {len(matches)} checkpoints "
+                         f"({', '.join(p.name for p in matches)}); set TRANSFORMER_PATH to the one to train on.")
+    return matches[0]
+
+
+def load_transformer(path):
+    print(f"Loading transformer from {path} ({'fp8' if BASE_FP8 else 'bf16'} base weights)")
     sd = {}
-    with safe_open(str(TRANSFORMER_PATH), framework="pt") as f:
+    with safe_open(str(path), framework="pt") as f:
         for key in f.keys():
             name = key
             for prefix in ("model.diffusion_model.", "diffusion_model.", "transformer.", "model."):
@@ -319,6 +331,7 @@ def load_transformer():
                     break
             sd[name] = f.get_tensor(key)
     model = MOSSTransformer(sd).eval().requires_grad_(False)
+    model.checkpoint_name = path.name  # recorded in the saved LoRA's metadata
     for m in model.lora_modules.values():
         m.lora_A.requires_grad_(True)
         m.lora_B.requires_grad_(True)
@@ -456,18 +469,20 @@ def vae_decode(vae, z):
 # Data
 # =============================================================================
 def build_dataset():
-    """Returns [(image_path, caption)]: every readable image in IMAGES_DIR that has a same-name .txt caption."""
+    """Returns [(image_path, caption)]: every usable image in IMAGES_DIR, captioned by its same-name .txt or DEFAULT_CAPTION."""
     files = sorted(p for p in IMAGES_DIR.rglob("*") if p.is_file())
     images = [p for p in files if p.suffix.lower() in IMAGE_EXTS]
     unsupported = sum(p.suffix.lower() not in (*IMAGE_EXTS, ".txt") for p in files)
 
-    entries, no_caption = [], []
+    entries, no_txt = [], set()
     for path in images:
         txt = path.with_suffix(".txt")
         if txt.is_file():
-            entries.append((path, txt.read_text(encoding="utf-8-sig").strip()))  # utf-8-sig: Notepad's BOM
+            caption = txt.read_text(encoding="utf-8-sig").strip()  # utf-8-sig: Notepad's BOM
         else:
-            no_caption.append(path)
+            caption = DEFAULT_CAPTION
+            no_txt.add(path)
+        entries.append((path, caption))
 
     def image_size(path):
         try:
@@ -476,11 +491,12 @@ def build_dataset():
         except Exception:
             return None
 
-    print(f"Scanning {len(entries)} captioned images in {IMAGES_DIR}...")
+    print(f"Scanning {len(entries)} images in {IMAGES_DIR}...")
     with ThreadPoolExecutor(16) as ex:
         sizes = list(ex.map(image_size, [p for p, _ in entries]))
 
-    items, unreadable, too_small, upscaled = [], [], [], 0
+    items, unreadable, too_small = [], [], []
+    upscaled = uncaptioned = empty_txt = 0
     for (path, caption), size in zip(entries, sizes):
         if size is None:
             unreadable.append(path)
@@ -488,25 +504,27 @@ def build_dataset():
             too_small.append(path)
         else:
             upscaled += size[0] * size[1] < TRAIN_AREA
+            uncaptioned += path in no_txt
+            empty_txt += path not in no_txt and not caption
             items.append((str(path), caption))
 
     def names(paths):
         shown = ", ".join(p.relative_to(IMAGES_DIR).as_posix() for p in paths[:10])
         return shown + (f", ... (+{len(paths) - 10})" if len(paths) > 10 else "")
 
-    if no_caption:
-        print(f"Skipping {len(no_caption)} image(s) with no .txt caption: {names(no_caption)}")
     if unreadable:
         print(f"Skipping {len(unreadable)} unreadable image(s): {names(unreadable)}")
     if too_small:
         print(f"Skipping {len(too_small)} image(s) with a short side under {MIN_SHORT_SIDE}px: {names(too_small)}")
     if not items:
-        raise SystemExit(f"No usable images in {IMAGES_DIR}. Put each image next to a .txt caption with the same name.")
+        raise SystemExit(f"No usable images in {IMAGES_DIR}.")
 
-    empty = sum(not caption for _, caption in items)
     print(f"\nUsing {len(items)} images, {len({c for _, c in items})} distinct captions.")
-    if empty:
-        print(f"  {empty} caption file(s) are empty; those images train on the empty prompt.")
+    if uncaptioned:
+        default = repr(DEFAULT_CAPTION) if DEFAULT_CAPTION else "the empty prompt"
+        print(f"  {uncaptioned} image(s) have no .txt caption; they train on {default} (DEFAULT_CAPTION).")
+    if empty_txt:
+        print(f"  {empty_txt} caption file(s) are empty; those images train on the empty prompt.")
     if upscaled:
         print(f"  {upscaled} image(s) are under {TRAIN_AREA / 1e6:.2f} MP and get upscaled (may come out soft).")
     if unsupported:
@@ -662,7 +680,7 @@ def save_lora(model, path, step, num_images):
         "ss_network_alpha": str(RANK),  # ALPHA/RANK is already folded into lora_B
         "ss_num_train_images": str(num_images),
         "training_info": json.dumps({"step": step, "epoch": round(step * GRAD_ACCUM / num_images, 3),
-                                     "images": num_images, "base": TRANSFORMER_PATH.name}),
+                                     "images": num_images, "base": model.checkpoint_name}),
     }
     save_file(tensors, str(path), metadata=metadata)
     print(f"Saved LoRA {path}")
@@ -684,16 +702,18 @@ def main():
     torch.backends.cuda.matmul.allow_tf32 = True
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
+    transformer_path = find_transformer()  # before caption encoding, so a bad path fails fast
     items = build_dataset()
     captions = list(dict.fromkeys(caption for _, caption in items))
-    count = min(SAMPLE_COUNT, len(captions))
-    sample_prompts = SAMPLE_PROMPTS or [captions[i * len(captions) // count] for i in range(count)]
+    previewable = [c for c in captions if c] or [""]  # prefer real captions; all-uncaptioned data previews the empty prompt
+    count = min(SAMPLE_COUNT, len(previewable))
+    sample_prompts = SAMPLE_PROMPTS or [previewable[i * len(previewable) // count] for i in range(count)]
     base_images = {}
     if SAMPLE_PREVIEWS:
         print("Preview prompts:\n" + "\n".join(f"  {p!r}" for p in sample_prompts) + "\n")
     embeds = encode_prompts([*captions, "", *sample_prompts])
     vae = load_vae()
-    model = load_transformer()
+    model = load_transformer(transformer_path)
 
     params = [p for m in model.lora_modules.values() for p in (m.lora_A, m.lora_B)]
     print(f"LoRA: rank {RANK}, {len(model.lora_modules)} modules, {sum(p.numel() for p in params) / 1e6:.1f}M params")

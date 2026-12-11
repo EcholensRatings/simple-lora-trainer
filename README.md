@@ -1,8 +1,8 @@
 # simple-lora-trainer
 
 A single-file LoRA trainer for **MOSS-Image** (OpenMOSS). Put images in
-`images/`, give each one a `.txt` caption with the same name, and run one
-script. The result is a `.safetensors` LoRA that loads in Forge Neo and ComfyUI.
+`images/`, optionally give each one a `.txt` caption with the same name, and
+run one script. The result is a `.safetensors` LoRA that loads in Forge Neo and ComfyUI.
 
 ## Requirements
 
@@ -25,15 +25,17 @@ NVIDIA driver that supports CUDA 13.2 or newer (`nvidia-smi` shows the version).
 For an older driver, change the `--extra-index-url` line and the `torch` pin
 to a build from https://download.pytorch.org/whl/ that your driver supports.
 
-Put a MOSS-Image transformer checkpoint at
-`model/moss_image_sft_bf16.safetensors`, or set `TRANSFORMER_PATH` to where
-yours is. Both checkpoint layouts work: the official one (separate q/k/v) and
+Put one MOSS-Image transformer checkpoint (any `.safetensors` file name) in
+`model/`, or set `TRANSFORMER_PATH` to where yours is. The default
+`model/*.safetensors` takes whichever single file is there; if several match,
+the script stops and asks you to name one. Both checkpoint layouts work: the official one (separate q/k/v) and
 ComfyUI-saved ones (fused qkv). The text encoder, tokenizer and VAE download
 from `OpenMOSS-Team/MOSS-Image-Base` on Hugging Face.
 
 ## Dataset
 
-Each image is captioned by the `.txt` file with the same name next to it:
+Each image is captioned by the `.txt` file with the same name next to it, if
+there is one:
 
 ```
 images/
@@ -41,16 +43,20 @@ images/
   dog_01.txt      a photo of sks dog lying on a beach
   dog_02.png
   dog_02.txt      a photo of sks dog in the snow, close-up
+  dog_03.jpg      no .txt: trains on DEFAULT_CAPTION
   extra/
-    dog_03.webp   sub-folders are scanned too
-    dog_03.txt
+    dog_04.webp   sub-folders are scanned too
+    dog_04.txt
 ```
 
 - Supported formats: `.jpg`, `.jpeg`, `.png`, `.webp`.
-- Images without a `.txt` caption, images that can't be opened, and images
-  whose short side is under `MIN_SHORT_SIDE` (768 px) are skipped and listed
-  when the script starts. Upscaled small images teach the LoRA blur.
+- Captions are optional. An image without a `.txt` file trains on
+  `DEFAULT_CAPTION`, which is the empty prompt unless you set it (for example
+  to a trigger word like `sks style`).
 - An empty `.txt` file trains that image on the empty prompt.
+- Images that can't be opened and images whose short side is under
+  `MIN_SHORT_SIDE` (768 px) are skipped and listed when the script starts.
+  Upscaled small images teach the LoRA blur.
 - Each image is resized to about 768×768 pixels in total, keeping its aspect
   ratio. Anything more elongated than 2:1 is center-cropped.
 - The text encoder only runs for captions it hasn't seen before. The results
@@ -94,8 +100,9 @@ likely change:
 | `TRAIN_AREA` | `768 * 768` | training resolution, in pixels |
 | `MIN_SHORT_SIDE` | `768` | smaller images are skipped; keep it at least the side of `TRAIN_AREA` |
 | `FLIP_PROB` | `0.0` | `0.5` mirrors half the images; leave at 0 if they contain text, logos or other one-sided details |
+| `DEFAULT_CAPTION` | `""` | caption for images with no `.txt` file; `""` is the empty prompt |
 | `CAPTION_DROPOUT` | `0.05` | fraction of steps trained on the empty prompt |
-| `SAMPLE_PROMPTS` | `[]` | preview prompts, one grid row each; when empty, `SAMPLE_COUNT` captions spread across the dataset are used |
+| `SAMPLE_PROMPTS` | `[]` | preview prompts, one grid row each; when empty, `SAMPLE_COUNT` non-empty captions spread across the dataset are used (the empty prompt if there are none) |
 | `SAMPLE_COUNT` | `6` | number of preview rows taken from the dataset |
 | `SAVES_PER_EPOCH` | `4` | checkpoint + preview grid every 1/4 epoch |
 | `SAMPLE_PREVIEWS` | `True` | set to `False` to save checkpoints without preview grids |
