@@ -61,6 +61,8 @@ images/
   ratio. Anything more elongated than 2:1 is center-cropped.
 - The text encoder only runs for captions it hasn't seen before. The results
   are cached, so editing one caption re-encodes only that caption.
+- Each image is VAE-encoded once, before training, and cached. Editing or
+  replacing an image re-encodes only that image.
 - After the first download, the model files load from the local Hugging Face
   cache, so training works without an internet connection.
 
@@ -79,7 +81,8 @@ Each run writes to `output/<OUTPUT_NAME>/`:
 | `samples/epoch_0.25.png`, ... | preview grid at each checkpoint: base model next to the LoRA |
 | `train_state.pt` | resume state (resuming continues the interrupted epoch in the same image order) |
 
-Caption embeddings are cached in `output/text_embeds.pt`, shared by all runs.
+Caption embeddings are cached in `output/text_embeds.pt` and image latents in
+`output/latents.pt` (about 0.6 MB per image), shared by all runs.
 
 Stopping and running the script again resumes from the last checkpoint. To
 start a new run, change `OUTPUT_NAME` or delete that folder.

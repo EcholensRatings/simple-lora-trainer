@@ -24,12 +24,14 @@ First run downloads the Qwen3.5-9B text encoder (~17 GB) and the FLUX.2 VAE from
 HF_REPO into the Hugging Face cache; later runs load them from the cache without
 touching the network. The text encoder runs on the GPU before training starts,
 only for captions it has not seen; embeddings are cached in TEXT_EMBEDS_PATH
-(shared by all runs), so editing a caption only re-encodes that caption.
+(shared by all runs), so editing a caption only re-encodes that caption. Images
+are likewise VAE-encoded once and cached in LATENTS_PATH.
 """
 
 import gc
 import json
 import math
+import os
 import random
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -43,7 +45,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 from safetensors import safe_open
 from safetensors.torch import save_file
 from torch.utils.checkpoint import checkpoint
-from torch.utils.data import DataLoader, Dataset, Sampler
+from torch.utils.data import DataLoader, Dataset
 
 # =============================================================================
 # Config
@@ -58,6 +60,7 @@ HF_REPO = "OpenMOSS-Team/MOSS-Image-Base"  # text encoder, tokenizer and VAE com
 OUTPUT_NAME = "moss_lora_768"
 OUTPUT_DIR = DATA_DIR / "output" / OUTPUT_NAME  # checkpoints, resume state, previews
 TEXT_EMBEDS_PATH = DATA_DIR / "output" / "text_embeds.pt"  # caption-embedding cache, keyed by caption text, shared by all runs
+LATENTS_PATH = DATA_DIR / "output" / "latents.pt"  # VAE-latent cache, keyed by image file and resize settings, shared by all runs
 
 # LoRA
 RANK = 8
@@ -533,7 +536,7 @@ def build_dataset():
     return items
 
 
-def load_image(path):
+def load_image(path, flip):
     with Image.open(path) as im:
         im = ImageOps.exif_transpose(im).convert("RGB")
     w, h = im.size
@@ -551,45 +554,80 @@ def load_image(path):
     im = im.resize((rw, rh), Image.LANCZOS)
     left, top = (rw - tw) // 2, (rh - th) // 2
     im = im.crop((left, top, left + tw, top + th))
-    if random.random() < FLIP_PROB:
+    if flip:
         im = ImageOps.mirror(im)
     return torch.from_numpy(np.asarray(im).copy()).permute(2, 0, 1).float() / 127.5 - 1
 
 
-class CaptionDataset(Dataset):
-    def __init__(self, items):
-        self.items = items
+class ImageDataset(Dataset):
+    """(key, pixels) for each (key, path, flip) job; pixels is None if the image can't be decoded."""
+
+    def __init__(self, jobs):
+        self.jobs = jobs
 
     def __len__(self):
-        return len(self.items)
+        return len(self.jobs)
 
     def __getitem__(self, i):
-        path, caption = self.items[i]
+        key, path, flip = self.jobs[i]
         try:
-            return load_image(path), caption
+            return key, load_image(path, flip)
         except Exception as e:
-            print(f"Unreadable image, replacing: {path} ({e})")
-            return self[random.randrange(len(self.items))]
+            print(f"Unreadable image, skipping: {path} ({e})")
+            return key, None
 
 
-class InfiniteShuffleSampler(Sampler):
+def latent_key(path, flip):
+    """Changes whenever the image file or the resize settings change, so stale latents are never used."""
+    st = os.stat(path)
+    return f"{path}|{st.st_size}|{st.st_mtime_ns}|{TRAIN_AREA}|{MAX_ASPECT}|{'flipped' if flip else ''}"
+
+
+@torch.no_grad()
+def encode_latents(vae, items):
+    """VAE latents of every image (and its mirror image if FLIP_PROB > 0), cached on disk like the captions.
+
+    Returns (items that could be decoded, [[latent, mirrored latent], ...]), latents fp16 [128, H/16, W/16] on the CPU.
+    """
+    path = LATENTS_PATH
+    cache = torch.load(path, weights_only=True) if path.exists() else {}
+    flips = (False, True) if FLIP_PROB > 0 else (False,)
+    keys = [[latent_key(p, flip) for flip in flips] for p, _ in items]
+    jobs = [(key, p, flip) for (p, _), ks in zip(items, keys) for key, flip in zip(ks, flips) if key not in cache]
+    if jobs:
+        print(f"Encoding {len(jobs)} image(s) with the VAE (cached for later runs)")
+        t0 = time.time()
+        loader = DataLoader(ImageDataset(jobs), batch_size=None, num_workers=NUM_WORKERS)
+        for n, (key, pixels) in enumerate(loader, 1):
+            if pixels is not None:
+                cache[key] = vae_encode(vae, pixels[None])[0].to(torch.float16).cpu()
+            if n % 50 == 0 or n == len(jobs):
+                elapsed = time.time() - t0
+                print(f"  {n}/{len(jobs)} encoded, {elapsed:.0f}s, ETA {elapsed / n * (len(jobs) - n):.0f}s")
+        tmp = path.with_suffix(".pt.tmp")
+        torch.save(cache, tmp)
+        tmp.replace(path)
+
+    kept, latents = [], []
+    for item, ks in zip(items, keys):
+        if all(key in cache for key in ks):
+            kept.append(item)
+            latents.append([cache[key] for key in ks])
+    if len(kept) < len(items):
+        print(f"Skipping {len(items) - len(kept)} image(s) that could not be decoded.")
+    return kept, latents
+
+
+def shuffled_indices(size, seed, skip):
     """Endless run of shuffled epochs (every image once per epoch), the same order on every run.
 
     The first `skip` indices are dropped, so a resumed run picks up mid-epoch where the last one stopped.
     """
-
-    def __init__(self, size, seed, skip):
-        self.size = size
-        self.seed = seed
-        self.skip = skip
-
-    def __iter__(self):
-        g = torch.Generator().manual_seed(self.seed)
-        skip = self.skip
-        while True:
-            order = torch.randperm(self.size, generator=g).tolist()
-            yield from order[skip:]
-            skip = max(0, skip - self.size)
+    g = torch.Generator().manual_seed(seed)
+    while True:
+        order = torch.randperm(size, generator=g).tolist()
+        yield from order[skip:]
+        skip = max(0, skip - size)
 
 
 def sample_sigma():
@@ -619,6 +657,7 @@ def moss_sigmas(steps):
 @torch.no_grad()
 def sample_previews(model, vae, embeds, prompts, epoch, base_images):
     """base_images: prompt -> base-model image. The base column never changes, so it is rendered once and reused."""
+    vae.to(DEVICE)  # kept on the CPU between previews: training only needs the cached latents
     sigmas = moss_sigmas(SAMPLE_STEPS)
     uncond_context = embeds[""].to(DEVICE)
     rows = []
@@ -644,6 +683,7 @@ def sample_previews(model, vae, embeds, prompts, epoch, base_images):
                 base_images[prompt] = row[-1]
         rows.append(row)
     set_multiplier(model, 1.0)
+    vae.cpu()
 
     label_h = 32
     grid = Image.new("RGB", (SAMPLE_WIDTH * len(SAMPLE_MULTIPLIERS), label_h + SAMPLE_HEIGHT * len(rows)), "white")
@@ -713,6 +753,8 @@ def main():
         print("Preview prompts:\n" + "\n".join(f"  {p!r}" for p in sample_prompts) + "\n")
     embeds = encode_prompts([*captions, "", *sample_prompts])
     vae = load_vae()
+    items, latents = encode_latents(vae, items)
+    vae.cpu()  # back on the GPU only while previews decode
     model = load_transformer(transformer_path)
 
     params = [p for m in model.lora_modules.values() for p in (m.lora_A, m.lora_B)]
@@ -742,10 +784,7 @@ def main():
         print(f"Already at step {start} of {total_steps} ({EPOCHS:g} epochs); nothing to do.")
         return
 
-    loader = DataLoader(CaptionDataset(items), batch_size=1,
-                        sampler=InfiniteShuffleSampler(len(items), SEED, start * GRAD_ACCUM),
-                        num_workers=NUM_WORKERS, persistent_workers=NUM_WORKERS > 0, pin_memory=True)
-    data = iter(loader)
+    order = shuffled_indices(len(items), SEED, start * GRAD_ACCUM)
 
     print(f"Training {EPOCHS:g} epochs over {len(items)} images = {total_steps} steps of {GRAD_ACCUM} images, "
           f"~{TRAIN_AREA / 1e6:.2f} MP per image. Saving every 1/{SAVES_PER_EPOCH} epoch "
@@ -754,9 +793,10 @@ def main():
     torch.cuda.reset_peak_memory_stats()
     for step in range(start, total_steps):
         for _ in range(GRAD_ACCUM):
-            pixels, caption = next(data)
-            x0 = vae_encode(vae, pixels)
-            prompt = "" if random.random() < CAPTION_DROPOUT else caption[0]
+            i = next(order)
+            flip = FLIP_PROB > 0 and random.random() < FLIP_PROB
+            x0 = latents[i][1 if flip else 0][None].to(DEVICE, torch.float32)
+            prompt = "" if random.random() < CAPTION_DROPOUT else items[i][1]
             sigma = sample_sigma()
             noise = torch.randn_like(x0)
             xt = (1 - sigma) * x0 + sigma * noise
