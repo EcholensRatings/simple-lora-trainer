@@ -29,6 +29,7 @@ are likewise VAE-encoded once and cached in LATENTS_PATH.
 """
 
 import gc
+import importlib.util
 import json
 import math
 import os
@@ -90,6 +91,7 @@ SEED = 0
 # Speed and memory
 BASE_FP8 = True                 # frozen block weights in fp8 (~4.7 GB instead of ~9.5 GB)
 FP8_MATMUL = True               # run those blocks' matmuls on fp8 tensor cores (~2x faster); needs BASE_FP8 and an RTX 40xx or newer
+COMPILE = True                  # torch.compile each block, fusing its elementwise ops; needs Triton (pip install triton-windows on Windows)
 GRADIENT_CHECKPOINTING = True
 TEXT_ENCODER_BATCH_TOKENS = 16384  # captions per text-encoder pass x their padded length; lower it if encoding runs out of VRAM
 
@@ -378,6 +380,12 @@ def load_transformer(path):
     for m in model.lora_modules.values():
         m.lora_A.requires_grad_(True)
         m.lora_B.requires_grad_(True)
+    if COMPILE:
+        # All blocks share one Block.forward; each variant (training, previews at each LoRA strength,
+        # block 22 without LoRA, new sequence lengths) is a recompile, more than the default limit of 8.
+        torch._dynamo.config.recompile_limit = 64
+        for layer in model.layers:
+            layer.compile()
     del sd
     gc.collect()
     return model
@@ -786,6 +794,15 @@ def main():
     transformer_path = find_transformer()
     if BASE_FP8 and FP8_MATMUL and torch.cuda.get_device_capability() < (8, 9):
         raise SystemExit("FP8_MATMUL needs an RTX 40xx or newer GPU (compute capability 8.9); set FP8_MATMUL = False.")
+    if COMPILE:
+        triton = importlib.util.find_spec("triton")
+        if triton is None:
+            raise SystemExit("COMPILE needs Triton. On Windows: pip install triton-windows (version: see requirements.txt), "
+                             "or set COMPILE = False.")
+        # triton-windows bundles a C compiler but only finds it in the system site-packages, not a per-user install.
+        tcc = Path(triton.origin).parent / "runtime" / "tcc" / "tcc.exe"
+        if "CC" not in os.environ and tcc.exists():
+            os.environ["CC"] = str(tcc)
     items = build_dataset()
     captions = list(dict.fromkeys(caption for _, caption in items))
     previewable = [c for c in captions if c] or [""]  # prefer real captions; all-uncaptioned data previews the empty prompt

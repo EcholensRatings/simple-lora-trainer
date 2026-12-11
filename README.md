@@ -25,6 +25,11 @@ NVIDIA driver that supports CUDA 13.2 or newer (`nvidia-smi` shows the version).
 For an older driver, change the `--extra-index-url` line and the `torch` pin
 to a build from https://download.pytorch.org/whl/ that your driver supports.
 
+On Windows it also installs `triton-windows`, which `torch.compile` needs
+(`COMPILE`). Its version must match torch: 3.9 for torch 2.15, 3.7 for torch
+2.13, and so on. If you change the torch pin, change that line too. It
+bundles its own C compiler, so you don't need Visual Studio.
+
 Put one MOSS-Image transformer checkpoint (any `.safetensors` file name) in
 `model/`, or set `TRANSFORMER_PATH` to where yours is. The default
 `model/*.safetensors` takes whichever single file is there; if several match,
@@ -84,6 +89,10 @@ Each run writes to `output/<OUTPUT_NAME>/`:
 Caption embeddings are cached in `output/text_embeds.pt` and image latents in
 `output/latents.pt` (about 0.6 MB per image), shared by all runs.
 
+With `COMPILE` on, the first steps and the first preview grid take a minute
+or two longer while `torch.compile` builds its kernels. Later runs reuse its
+on-disk cache.
+
 Stopping and running the script again resumes from the last checkpoint. To
 start a new run, change `OUTPUT_NAME` or delete that folder.
 
@@ -111,6 +120,7 @@ likely change:
 | `SAMPLE_PREVIEWS` | `True` | set to `False` to save checkpoints without preview grids |
 | `BASE_FP8` | `True` | set to `False` to keep the base model in bf16 (~9.5 GB) |
 | `FP8_MATMUL` | `True` | runs the base model's matmuls on fp8 tensor cores (RTX 40xx or newer): about 1.8× faster, slightly less exact |
+| `COMPILE` | `True` | `torch.compile` each block; needs `triton-windows` on Windows |
 
 ## Using the LoRA
 
