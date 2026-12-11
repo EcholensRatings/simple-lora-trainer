@@ -121,6 +121,7 @@ likely change:
 | `BASE_FP8` | `True` | set to `False` to keep the base model in bf16 (~9.5 GB) |
 | `FP8_MATMUL` | `True` | runs the base model's matmuls on fp8 tensor cores (RTX 40xx or newer): about 1.8× faster, slightly less exact |
 | `COMPILE` | `True` | `torch.compile` each block; needs `triton-windows` on Windows |
+| `UNCHECKPOINTED_BLOCKS` | `16` | blocks that skip gradient checkpointing: faster, ~0.26 GB of VRAM each; lower it if you run out of memory |
 
 ## Using the LoRA
 

@@ -26,6 +26,11 @@ touching the network. The text encoder runs on the GPU before training starts,
 only for captions it has not seen; embeddings are cached in TEXT_EMBEDS_PATH
 (shared by all runs), so editing a caption only re-encodes that caption. Images
 are likewise VAE-encoded once and cached in LATENTS_PATH.
+
+Speed: the frozen blocks run their matmuls on fp8 tensor cores (FP8_MATMUL), are
+compiled with torch.compile (COMPILE; needs triton-windows on Windows, see
+requirements.txt), and the last UNCHECKPOINTED_BLOCKS blocks skip gradient
+checkpointing. The first steps and the first preview are slow while compiling.
 """
 
 import gc
@@ -92,7 +97,8 @@ SEED = 0
 BASE_FP8 = True                 # frozen block weights in fp8 (~4.7 GB instead of ~9.5 GB)
 FP8_MATMUL = True               # run those blocks' matmuls on fp8 tensor cores (~2x faster); needs BASE_FP8 and an RTX 40xx or newer
 COMPILE = True                  # torch.compile each block, fusing its elementwise ops; needs Triton (pip install triton-windows on Windows)
-GRADIENT_CHECKPOINTING = True
+UNCHECKPOINTED_BLOCKS = 16      # last N of the 42 blocks skip gradient checkpointing: each ~6 ms/image faster but holds ~0.26 GB
+                                # (~0.55 GB without COMPILE). Lower it on out-of-memory; raise it while the logged vram stays under ~13 GB
 TEXT_ENCODER_BATCH_TOKENS = 16384  # captions per text-encoder pass x their padded length; lower it if encoding runs out of VRAM
 
 # Checkpoints and preview grids
@@ -344,7 +350,7 @@ class MOSSTransformer(nn.Module):
         for i, layer in enumerate(self.layers):
             if i in skip_layers:
                 continue
-            if GRADIENT_CHECKPOINTING and torch.is_grad_enabled():
+            if torch.is_grad_enabled() and i < len(self.layers) - UNCHECKPOINTED_BLOCKS:
                 h = checkpoint(layer, h, rope, mod, use_reentrant=False)
             else:
                 h = layer(h, rope, mod)
