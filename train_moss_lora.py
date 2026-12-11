@@ -60,8 +60,8 @@ OUTPUT_DIR = DATA_DIR / "output" / OUTPUT_NAME  # checkpoints, resume state, pre
 TEXT_EMBEDS_PATH = DATA_DIR / "output" / "text_embeds.pt"  # caption-embedding cache, keyed by caption text, shared by all runs
 
 # LoRA
-RANK = 4
-ALPHA = 4.0                    # keep equal to RANK: the update is scaled by ALPHA / RANK
+RANK = 8
+ALPHA = 8.0                    # keep equal to RANK: the update is scaled by ALPHA / RANK
 LORA_TARGETS = ("q", "k", "v", "o", "ffn_up_gate", "ffn_down")
 SKIP_LORA_LAYERS = (22,)        # MOSS skips block 22 in the CFG negative branch; ai-toolkit's MOSS LoRAs leave it out too
 
@@ -75,7 +75,7 @@ FLIP_PROB = 0.0                 # 0.5 doubles the data, but mirrors anything asy
 NUM_WORKERS = 4
 
 # Optimization
-EPOCHS = 2                      # passes over the dataset; fractions work (e.g. 1.5)
+EPOCHS = 8                      # passes over the dataset; fractions work (e.g. 1.5)
 GRAD_ACCUM = 4                  # images per optimizer step (micro-batch is 1 image)
 LEARNING_RATE = 1e-4
 WEIGHT_DECAY = 0.01
@@ -90,12 +90,12 @@ GRADIENT_CHECKPOINTING = True
 TEXT_ENCODER_BATCH_TOKENS = 16384  # captions per text-encoder pass x their padded length; lower it if encoding runs out of VRAM
 
 # Checkpoints and preview grids
-SAVES_PER_EPOCH = 4             # LoRA checkpoint + preview grid each time another 1/4 epoch is complete
+SAVES_PER_EPOCH = 1             # LoRA checkpoint + preview grid each time another 1/4 epoch is complete
 SAMPLE_PREVIEWS = True          # False: save checkpoints only, no preview grids
 RESUME = True                   # continue from OUTPUT_DIR/train_state.pt if it exists
 LOG_EVERY = 10                  # optimizer steps between log lines
 SAMPLE_PROMPTS = []             # one grid row per prompt; empty = SAMPLE_COUNT captions spread across the dataset
-SAMPLE_COUNT = 6
+SAMPLE_COUNT = 4
 SAMPLE_MULTIPLIERS = (0.0, 1.0)  # grid columns: 0 = base model, 1 = LoRA as trained
 SAMPLE_WIDTH = 768
 SAMPLE_HEIGHT = 768
