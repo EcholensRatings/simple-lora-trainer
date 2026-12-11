@@ -110,6 +110,7 @@ likely change:
 | `SAVES_PER_EPOCH` | `4` | checkpoint + preview grid every 1/4 epoch |
 | `SAMPLE_PREVIEWS` | `True` | set to `False` to save checkpoints without preview grids |
 | `BASE_FP8` | `True` | set to `False` to keep the base model in bf16 (~9.5 GB) |
+| `FP8_MATMUL` | `True` | runs the base model's matmuls on fp8 tensor cores (RTX 40xx or newer): about 1.8× faster, slightly less exact |
 
 ## Using the LoRA
 

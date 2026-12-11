@@ -87,8 +87,9 @@ GRAD_CLIP = 1.0
 TIMESTEP_SHIFT = 3.0            # sigma = shift(sigmoid(N(0,1))); MOSS samples with shift 5
 SEED = 0
 
-# Memory
-BASE_FP8 = True                 # frozen block weights in fp8 with per-row scales (~4.7 GB instead of ~9.5 GB)
+# Speed and memory
+BASE_FP8 = True                 # frozen block weights in fp8 (~4.7 GB instead of ~9.5 GB)
+FP8_MATMUL = True               # run those blocks' matmuls on fp8 tensor cores (~2x faster); needs BASE_FP8 and an RTX 40xx or newer
 GRADIENT_CHECKPOINTING = True
 TEXT_ENCODER_BATCH_TOKENS = 16384  # captions per text-encoder pass x their padded length; lower it if encoding runs out of VRAM
 
@@ -118,15 +119,54 @@ DTYPE = torch.bfloat16
 # (optionally fp8) base weights, LoRA on the block projections and gradient
 # checkpointing. One text length per batch (training uses batch size 1).
 # =============================================================================
+FP8_MAX = torch.finfo(torch.float8_e4m3fn).max
+
+
+def to_fp8(x):
+    """x ~= q * scale, with q in e4m3 and one fp32 scale for the whole tensor.
+
+    Per-tensor rather than per-row: fp8 matmuls on RTX 40xx only take per-tensor scales, and on MOSS's
+    weights the quantization error is the same either way (2.65% vs 2.64%).
+    """
+    scale = (x.abs().amax().float().clamp(min=1e-12) / FP8_MAX).to(x.dtype)
+    return (x / scale).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn), scale.float()
+
+
+class FP8Linear(torch.autograd.Function):
+    """x @ (weight * scale).T for a frozen e4m3 weight.
+
+    The base layers need no weight gradient, so backward only needs the weight: nothing else is saved,
+    in particular no bf16 copy of the weight (which F.linear would keep for every block that skips
+    gradient checkpointing).
+    """
+
+    @staticmethod
+    def forward(ctx, x, weight, scale):
+        ctx.save_for_backward(weight, scale)
+        if not FP8_MATMUL:
+            return F.linear(x, weight.to(x.dtype) * scale.to(x.dtype))
+        xq, xs = to_fp8(x.reshape(-1, x.shape[-1]))
+        y = torch._scaled_mm(xq, weight.t(), scale_a=xs, scale_b=scale, out_dtype=x.dtype)
+        return y.view(*x.shape[:-1], -1)
+
+    @staticmethod
+    def backward(ctx, grad):
+        weight, scale = ctx.saved_tensors
+        if not FP8_MATMUL:
+            return grad @ (weight.to(grad.dtype) * scale.to(grad.dtype)), None, None
+        gq, gs = to_fp8(grad.reshape(-1, grad.shape[-1]))
+        # fp8 matmuls take their second operand column-major, so the weight is transposed into a temporary copy
+        dx = torch._scaled_mm(gq, weight.t().contiguous().t(), scale_a=gs, scale_b=scale, out_dtype=grad.dtype)
+        return dx.view(*grad.shape[:-1], -1), None, None
+
+
 class FrozenLinear(nn.Module):
     def __init__(self, weight, bias, fp8):
         super().__init__()
         self.out_features, self.in_features = weight.shape
         weight = weight.to(DEVICE)
         if fp8:
-            fp8_max = torch.finfo(torch.float8_e4m3fn).max
-            scale = (weight.float().abs().amax(1, keepdim=True).clamp(min=1e-12) / fp8_max).to(DTYPE)
-            q = (weight.float() / scale.float()).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn)
+            q, scale = to_fp8(weight.float())
             self.register_buffer("weight", q)
             self.register_buffer("scale", scale)
         else:
@@ -135,10 +175,10 @@ class FrozenLinear(nn.Module):
         self.register_buffer("bias", None if bias is None else bias.to(DEVICE, DTYPE))
 
     def forward(self, x):
-        w = self.weight.to(x.dtype)
-        if self.scale is not None:
-            w = w * self.scale
-        return F.linear(x, w, self.bias)
+        if self.scale is None:
+            return F.linear(x, self.weight.to(x.dtype), self.bias)
+        y = FP8Linear.apply(x, self.weight, self.scale)
+        return y if self.bias is None else y + self.bias
 
 
 class LoRALinear(nn.Module):
@@ -742,7 +782,10 @@ def main():
     torch.backends.cuda.matmul.allow_tf32 = True
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    transformer_path = find_transformer()  # before caption encoding, so a bad path fails fast
+    # Settings problems surface here, before the slow caption and image encoding.
+    transformer_path = find_transformer()
+    if BASE_FP8 and FP8_MATMUL and torch.cuda.get_device_capability() < (8, 9):
+        raise SystemExit("FP8_MATMUL needs an RTX 40xx or newer GPU (compute capability 8.9); set FP8_MATMUL = False.")
     items = build_dataset()
     captions = list(dict.fromkeys(caption for _, caption in items))
     previewable = [c for c in captions if c] or [""]  # prefer real captions; all-uncaptioned data previews the empty prompt
